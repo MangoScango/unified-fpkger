@@ -82,8 +82,11 @@
 #   that needs a newer libkernel shows up under its own name.
 #
 #   The default targets are the first release of each major version from 4.00,
-#   the lowest the community backports to. The sprx mapping comes from
-#   fw-modules.csv beside the other tables.
+#   the lowest the community backports to. A real PS4 release dump, named
+#   ps4_6.72 in fw-levels.csv, sorts before every PS5 level; --sdk auto can
+#   therefore target it when all a title's imports existed there, and --target
+#   accepts it explicitly, but it is not one of the default targets. The sprx
+#   mapping comes from fw-modules.csv beside the other tables.
 # ----------------------------------------------------------------------------
 import csv
 import json
@@ -205,8 +208,22 @@ def find_content(dump):
     return execs, sfo
 
 
+def is_ps4_level(name):
+    return name.startswith('ps4_')
+
+
 def fw_key(name):
+    # A real PS4 release (ps4_6.72) predates every PS5 compat level, so it
+    # sorts before 1.00 rather than by its PS4 version number.
+    if is_ps4_level(name):
+        return (0,) + tuple(int(part) for part in name[4:].split('.'))
     return tuple(int(part) for part in name.split('.'))
+
+
+def level_label(name):
+    if is_ps4_level(name):
+        return 'PS4 %s' % name[4:]
+    return 'PS5 %s' % name
 
 
 def version_field(stamp):
@@ -388,25 +405,29 @@ def choose_sdk(dumps):
                      'an update superseded it'
                      % (len(superseded),
                         ', '.join(sorted({lib for lib, _ in superseded}))))
-    lines.append('floor: PS5 %s%s' % (
-        floor, '  (%s)' % label(floor_for) if floor_for
+    lines.append('floor: %s%s' % (
+        level_label(floor), '  (%s)' % label(floor_for) if floor_for
         else '  (no import raises it)'))
     if rank[ceiling] < rank[levels[-1]]:
-        lines.append('ceiling: PS5 %s  (%s is gone after it)'
-                     % (ceiling, label(ceiling_for)))
+        lines.append('ceiling: %s  (%s is gone after it)'
+                     % (level_label(ceiling), label(ceiling_for)))
     if rank[ceiling] < rank[floor]:
         die('no sampled firmware exports every import: floor is %s but %s '
-            'is gone after %s' % (floor, label(ceiling_for), ceiling))
+            'is gone after %s'
+            % (level_label(floor), label(ceiling_for), level_label(ceiling)))
     for pair, missing in gated:
         above = [fw for fw in missing if rank.get(fw, -1) >= rank[floor]]
         if above:
             lines.append('%s is missing at %s inside its own range'
                          % (label(pair), ', '.join(above)))
 
-    stamp = relax_point_release(stamps[floor])
-    if stamp != stamps[floor]:
+    raw = stamps[floor]
+    # PS5 compat levels are synthetic (7.59, 8.54) and need rounding down to
+    # a real PS4 release. A PS4 level's stamp is already a real release.
+    stamp = raw if is_ps4_level(floor) else relax_point_release(raw)
+    if stamp != raw:
         lines.append('stamp 0x%08x relaxed to 0x%08x, a PS4 release that exists'
-                     % (stamps[floor], stamp))
+                     % (raw, stamp))
     return stamp, lines
 
 
@@ -749,10 +770,10 @@ def render_library_report(title, verbose, rank):
     if floor is None:
         lines.append('  floor: none')
     elif not title['targets'] and not title['needs_injection']:
-        lines.append('  floor PS5 %s: no injection needed (backport floor %s)'
-                     % (floor, BACKPORT_FLOOR))
+        lines.append('  floor %s: no injection needed (backport floor %s)'
+                     % (level_label(floor), BACKPORT_FLOOR))
     else:
-        lines.append('  floor PS5 %s%s' % (floor, '  (%s / %s)' % (
+        lines.append('  floor %s%s' % (level_label(floor), '  (%s / %s)' % (
             by['library'], by['name'] or by['nid']) if by
             else '  (no import raises it)'))
 
@@ -847,7 +868,7 @@ def library_requirements(dirs, verbose, targets, json_path):
     for t in targets or ():
         if t not in levels:
             die('unknown firmware level %s; known: %s' % (t, ', '.join(levels)))
-        if fw_key(t) < fw_key(BACKPORT_FLOOR):
+        if not is_ps4_level(t) and fw_key(t) < fw_key(BACKPORT_FLOOR):
             die('%s is below the backport floor %s' % (t, BACKPORT_FLOOR))
     if targets:
         targets = sorted(set(targets), key=fw_key)
