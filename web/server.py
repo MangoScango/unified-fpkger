@@ -35,6 +35,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -1008,13 +1009,25 @@ def extract_ps4_step(job, spec, pkg_path):
 
     os.makedirs(dest)
     job.step = f"extracting {os.path.basename(pkg_path)}"
+    # orbis-pub-cmd fails on any output path over 256 characters, so under
+    # Wine it writes through a short symlink to dest instead.
+    link_dir = None
+    out_path = dest
+    if os.name != "nt":
+        link_dir = tempfile.mkdtemp(prefix="fpk")
+        out_path = os.path.join(link_dir, "x")
+        os.symlink(dest, out_path)
     argv = [ORBIS_PUB_CMD, "img_extract", "--passcode", PS4_PASSCODE,
-            winpath(pkg_path), winpath(dest)]
+            winpath(pkg_path), winpath(out_path)]
     if os.name != "nt":
         argv.insert(0, "wine")
     start = job.line_count
-    rc = run(job, argv, cwd=dest,
-             env_extra=None if os.name == "nt" else {"WINEDEBUG": "-all"})
+    try:
+        rc = run(job, argv, cwd=dest,
+                 env_extra=None if os.name == "nt" else {"WINEDEBUG": "-all"})
+    finally:
+        if link_dir:
+            shutil.rmtree(link_dir, ignore_errors=True)
     if rc != 0:
         detail = job.tail(start)
         shutil.rmtree(dest, ignore_errors=True)
