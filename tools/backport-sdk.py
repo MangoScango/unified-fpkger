@@ -291,9 +291,6 @@ def observed_sdk(dumps):
     for dump in dumps:
         execs, _ = find_content(dump)
         for rel in execs:
-            data = open(os.path.join(dump, rel), 'rb').read(4)
-            if data != b'\x7fELF':
-                continue
             module = ps4elf.read(os.path.join(dump, rel))
             if module is None:
                 continue
@@ -1064,6 +1061,13 @@ def main(argv):
     patched = 0
     for rel in execs:
         data = bytearray(open(os.path.join(dump, rel), 'rb').read())
+        # A restamped SELF is written out as its ELF, which img_create signs.
+        if bytes(data[:4]) in SELF_MAGICS:
+            try:
+                data = bytearray(ps4elf.unself(bytes(data)))
+            except (ValueError, struct.error, IndexError) as err:
+                print('%-34s %s, skipped' % (rel, err))
+                continue
         if data[:4] != b'\x7fELF':
             print('%-34s not an ELF, skipped' % rel)
             continue

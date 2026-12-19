@@ -39,6 +39,7 @@ PROSPERO = dict(strtab=5, strsz=10, symtab=6,
 ID_ALPHABET = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                "abcdefghijklmnopqrstuvwxyz0123456789+-")
 SYMBOL_ENTRY = struct.Struct('<IBBHQQ')
+SELF_MAGICS = (b'\x4f\x15\x3d\x1d', b'\x54\x14\xf5\xee')
 
 
 class NotAnElf(ValueError):
@@ -66,6 +67,8 @@ class Module:
         self.path = str(path)
         with open(path, 'rb') as fh:
             self.data = fh.read()
+        if self.data[:4] in SELF_MAGICS:
+            self.data = unself(self.data)
         if self.data[:4] != b'\x7fELF':
             raise NotAnElf(f'{path}: not an ELF')
 
@@ -201,6 +204,48 @@ class Module:
         if at == 0x14 and revision < 3:
             return None
         return struct.unpack_from('<I', self.data, self.param + at)[0]
+
+
+def unself(data):
+    """Rebuild the plain ELF inside an unencrypted, uncompressed SELF.
+
+    Raises ValueError for anything else, including retail-encrypted SELFs.
+    """
+    if data[:4] not in SELF_MAGICS:
+        raise ValueError('not a SELF')
+    count, = struct.unpack_from('<H', data, 0x18)
+    entries = [struct.unpack_from('<QQQQ', data, 0x20 + i * 0x20)
+               for i in range(count)]
+    ehdr = 0x20 + count * 0x20
+    phoff, = struct.unpack_from('<Q', data, ehdr + 0x20)
+    phentsize, phnum = struct.unpack_from('<HH', data, ehdr + 0x36)
+    phdrs = [struct.unpack_from('<IIQQQQQQ', data, ehdr + phoff + i * phentsize)
+             for i in range(phnum)]
+    headers = phoff + phnum * phentsize
+    out = bytearray(max([headers] + [p[2] + p[5] for p in phdrs]))
+    out[:headers] = data[ehdr:ehdr + headers]
+    spans, end = [], 0
+    for props, offset, filesz, _memsz in entries:
+        end = max(end, offset + filesz)
+        # Bit 11 marks an entry carrying segment data; bits 20-31 name the
+        # program header it backs.
+        if not props & 0x800:
+            continue
+        if props & 0xa:
+            raise ValueError('encrypted or compressed segment')
+        phdr = phdrs[(props >> 20) & 0xfff]
+        p_offset, p_filesz = phdr[2], phdr[5]
+        out[p_offset:p_offset + p_filesz] = data[offset:offset + min(filesz, p_filesz)]
+        spans.append((p_offset, p_offset + p_filesz))
+    # Segments no entry covers (PT_SCE_VERSION, notes) follow the last entry,
+    # in program header order.
+    for phdr in phdrs:
+        p_offset, p_filesz = phdr[2], phdr[5]
+        if not p_filesz or any(lo <= p_offset < hi for lo, hi in spans):
+            continue
+        out[p_offset:p_offset + p_filesz] = data[end:end + p_filesz].ljust(p_filesz, b'\0')
+        end += p_filesz
+    return bytes(out)
 
 
 def read(path):
