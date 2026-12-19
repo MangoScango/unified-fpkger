@@ -53,6 +53,7 @@ sys.path.insert(0, TOOLS)
 import pfsdump  # noqa: E402
 import psn_entitlements  # noqa: E402
 from tools import playgo_state, sc_overlay  # noqa: E402
+from tools.sfo import SFOError, load_sfo  # noqa: E402
 from ps_pkg_info import pkg as pkgmod  # noqa: E402
 
 sys.path.insert(0, HERE)
@@ -125,6 +126,9 @@ def default_roots():
 
 ROOTS = default_roots()
 BASE_DIR = ROOTS[0] if ROOTS else os.path.realpath(os.getcwd())
+SDK_DIR = setting("SDK_DIR") or os.path.join(TOOLS, "PS4_Fake_PKG_Tools_3")
+ORBIS_PUB_CMD = setting("ORBIS_PUB_CMD") or os.path.join(SDK_DIR, "orbis-pub-cmd.exe")
+PS4_PASSCODE = "0" * 32
 
 
 def pick_log_dir():
@@ -874,6 +878,157 @@ def package_mtimes(directory):
             if entry.is_file() and entry.name.lower().endswith(".pkg")}
 
 
+def winpath(path):
+    """A filesystem path as the Wine tools under the same prefix see it."""
+    if os.name == "nt":
+        return path
+    try:
+        out = subprocess.run(["winepath", "-w", path], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, check=False)
+    except OSError as err:
+        raise JobError(f"could not run winepath: {err}") from None
+    value = out.stdout.decode(errors="replace").strip()
+    if out.returncode != 0 or not value:
+        raise JobError(f"winepath could not translate {path}")
+    return value
+
+
+def normalize_ps4_extract(tree):
+    """Make an extracted PS4 package's param.sfo acceptable to build-pkg.py.
+
+    orbis-pub-cmd's img_create rejects a missing FORMAT and a one-digit APP_VER
+    major, and an app volume may not carry the patch/remaster fields. Editing
+    the extraction's real copy leaves the original package untouched.
+    """
+    sfo_path = os.path.join(tree, "sce_sys", "param.sfo")
+    try:
+        data, _magic = load_sfo(sfo_path)
+    except (OSError, SFOError, ValueError) as err:
+        raise JobError(f"extracted package has no readable sce_sys/param.sfo: "
+                       f"{err}") from None
+    changed = False
+    if not data.query("FORMAT"):
+        data.set("str", "FORMAT", "obs")
+        changed = True
+    for key in ("APP_VER", "VERSION", "TARGET_APP_VER"):
+        value = data.query(key)
+        if value and re.fullmatch(r"\d+\.\d+", value):
+            major, minor = value.split(".", 1)
+            if len(major) < 2:
+                data.edit(key, f"{int(major):02d}.{minor}")
+                changed = True
+    category = (data.query("CATEGORY") or "").lower()
+    if category != "ac" and not category.startswith("gp"):
+        if data.query("REMASTER_TYPE") is not None:
+            data.delete("REMASTER_TYPE")
+            changed = True
+        if data.query("TARGET_APP_VER") is not None:
+            data.delete("TARGET_APP_VER")
+            changed = True
+    if changed:
+        try:
+            data.write(sfo_path)
+        except (OSError, SFOError, ValueError) as err:
+            raise JobError(f"could not normalise extracted param.sfo: {err}") from None
+
+
+def extract_ps4_step(job, spec, pkg_path):
+    """Extract a PS4 pkg into a build-pkg.py tree and return it.
+
+    orbis-pub-cmd's img_extract writes the image to <stem>-extract/Image0 and
+    the SC metadata to <stem>-extract/Sc0. The SC files belong in
+    Image0/sce_sys, so they are copied there and the sfo normalised. License-
+    only (AL) add-on packages carry no Image0, so their Sc0 becomes the tree.
+    An earlier extraction is reused when its param.sfo declares the same
+    content.
+    """
+    if not os.path.isfile(ORBIS_PUB_CMD):
+        raise JobError(f"rebuilding a PS4 pkg needs orbis-pub-cmd.exe, which is "
+                       f"missing: {ORBIS_PUB_CMD}")
+    try:
+        with pkgmod.Pkg.open(pkg_path) as pkg:
+            content_id = pkg.content_id or ""
+            title_id = (pkg.title_id
+                        or dumpscan.title_id_from_content_id(content_id))
+            is_addon = dumpscan.ps4_role(pkg.category) == "addon"
+    except (pkgmod.PkgError, OSError) as err:
+        raise JobError(f"could not read {pkg_path}: {err}") from None
+    stem = os.path.splitext(os.path.basename(pkg_path))[0]
+    dest = os.path.join(os.path.dirname(pkg_path), f"{stem}-extract")
+    tree = os.path.join(dest, "Image0")
+    sc0 = os.path.join(dest, "Sc0")
+    sfo_path = os.path.join(tree, "sce_sys", "param.sfo")
+
+    def identity(path=sfo_path):
+        try:
+            data, _magic = load_sfo(path)
+        except (OSError, SFOError, ValueError):
+            return None, None
+        extracted_id = data.query("CONTENT_ID") or ""
+        extracted_title = (data.query("TITLE_ID")
+                           or dumpscan.title_id_from_content_id(extracted_id))
+        return extracted_id, extracted_title
+
+    def check_identity(path, where):
+        extracted_id, extracted_title = identity(path)
+        same = (extracted_id == content_id if content_id
+                else bool(title_id) and extracted_title == title_id)
+        if not same:
+            raise JobError(f"{where} already exists but is not "
+                           f"{title_id or 'this package'}'s extraction; move it "
+                           "away or delete it to re-extract")
+
+    def prepare():
+        if not os.path.isdir(tree):
+            if is_addon and os.path.isfile(os.path.join(sc0, "param.sfo")):
+                os.makedirs(os.path.join(tree, "sce_sys"))
+            else:
+                raise JobError(f"the extraction finished but {tree} is missing")
+        if os.path.isdir(sc0):
+            shutil.copytree(sc0, os.path.join(tree, "sce_sys"), dirs_exist_ok=True)
+        if not os.path.isfile(sfo_path):
+            raise JobError(f"the extraction finished but {sfo_path} is missing")
+        normalize_ps4_extract(tree)
+
+    if os.path.exists(dest):
+        sc0_sfo = os.path.join(sc0, "param.sfo")
+        if os.path.isfile(sfo_path):
+            check_identity(sfo_path, dest)
+            prepare()
+        elif is_addon and os.path.isfile(sc0_sfo):
+            # Finish an extraction of a metadata-only add-on from a prior run.
+            check_identity(sc0_sfo, dest)
+            prepare()
+        else:
+            raise JobError(f"{dest} already exists but is not a complete PS4 "
+                           "extraction; move it away")
+        job.say(f"reusing existing extraction: {tree}")
+        job.outputs.append(dest)
+        return tree
+
+    os.makedirs(dest)
+    job.step = f"extracting {os.path.basename(pkg_path)}"
+    argv = [ORBIS_PUB_CMD, "img_extract", "--passcode", PS4_PASSCODE,
+            winpath(pkg_path), winpath(dest)]
+    if os.name != "nt":
+        argv.insert(0, "wine")
+    start = job.line_count
+    rc = run(job, argv, cwd=dest,
+             env_extra=None if os.name == "nt" else {"WINEDEBUG": "-all"})
+    if rc != 0:
+        detail = job.tail(start)
+        shutil.rmtree(dest, ignore_errors=True)
+        raise JobError(f"pkg extraction failed (exit {rc})"
+                       + ("".join(f"\n  {line}" for line in detail) if detail else ""))
+    try:
+        prepare()
+    except JobError:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    job.outputs.append(dest)
+    return tree
+
+
 def extract_step(job, spec, pkg_path):
     """Extract a PS5 pkg into a tree build-pkg.py can take, and return the tree.
 
@@ -929,13 +1084,31 @@ def build_step(job, spec, src, platform):
     """Build from src and return the loose tree used (a rebuild's extraction)."""
     out_dir = spec["out_dir"]
     os.makedirs(out_dir, exist_ok=True)
-    if platform != "ps4" and spec.get("layers") and spec["layers"].get("rebuild"):
+    layers = spec.get("layers")
+    if platform != "ps4" and layers and layers.get("rebuild"):
         src = extract_step(job, spec, src)
     if platform == "ps4":
+        mode = spec["ps4"]["mode"]
+        if layers and layers.get("rebuild"):
+            def layer_dir(path):
+                if not path:
+                    return None
+                return (extract_ps4_step(job, spec, path)
+                        if path.lower().endswith(".pkg") else path)
+            base_dir = layer_dir(layers.get("base"))
+            update_dir = layer_dir(layers.get("update"))
+            addon_dirs = [layer_dir(p) for p in layers.get("addons") or []]
+            layers = {**layers, "base": base_dir, "update": update_dir,
+                      "addons": addon_dirs}
+            if not base_dir and not addon_dirs:
+                raise JobError("nothing to build: the package rebuild has no "
+                               "base or add-ons")
+            src = base_dir or addon_dirs[0]
+            mode = layers.get("mode") or mode
         before = package_mtimes(out_dir)
         job.step = f"building {os.path.basename(src)} (PS4)"
         opts = spec["ps4"]
-        argv = [sys.executable, BUILD_PKG, "ps4", "--" + opts["mode"]]
+        argv = [sys.executable, BUILD_PKG, "ps4", "--" + mode]
         if not opts["backport"]:
             argv.append("--no-backport")
         for key, flag in (("sdk", "--sdk"), ("keystone", "--keystone"),
@@ -944,7 +1117,6 @@ def build_step(job, spec, src, platform):
                           ("update_dir", "--update"), ("dlc_dir", "--dlc")):
             if opts.get(key):
                 argv += [flag, opts[key]]
-        layers = spec.get("layers")
         if layers is not None:
             # From a scan: every layer is named, so the builder's sibling
             # lookup is turned off. Named add-ons still build under --no-dlc,
@@ -1669,9 +1841,9 @@ def scanned_tree(path, label, platform, role, title_id=None):
     return meta
 
 
-def scanned_pkg(path):
+def scanned_pkg(path, label="package"):
     """A package the scan offered, re-read here: the page's word is not trusted."""
-    real = resolve_path(path, "package", "file")
+    real = resolve_path(path, label, "file")
     if not real.lower().endswith(".pkg"):
         raise BadRequest(f"not a .pkg: {real}")
     try:
@@ -1679,15 +1851,28 @@ def scanned_pkg(path):
     except (pkgmod.PkgError, OSError) as err:
         raise BadRequest(f"could not parse {real}: {err}") from None
     with pkg:
-        if pkg.platform != "PS5":
-            raise BadRequest(f"only PS5 packages can be rebuilt for now: {real}")
+        if pkg.platform not in ("PS4", "PS5"):
+            raise BadRequest(f"unsupported package platform: {real}")
+        if pkg.platform == "PS4" and pkg.edition == "Retail":
+            raise BadRequest(f"{real} is a retail package; only fpkg packages can be rebuilt")
         if pkg.is_metadata_fragment(os.path.getsize(real)):
             raise BadRequest(f"{real} is a metadata fragment, not a full package")
-        if pkg.kind == "Update":
-            raise BadRequest(f"{real} is a patch image; it cannot be rebuilt on its own")
+        content_id = pkg.content_id or None
+        title_id = pkg.title_id or dumpscan.title_id_from_content_id(content_id or "") or None
+        if pkg.platform == "PS5":
+            if pkg.kind == "Update":
+                raise BadRequest(f"{real} is a patch image; it cannot be rebuilt on its own")
+            role, kind = "base", pkg.kind
+        else:
+            role = dumpscan.ps4_role(pkg.category)
+            kind = dumpscan.ps4_kind(pkg.category)
         title = pkg.title or pkg.title_id
-        kind = pkg.kind
-    return real, title or os.path.splitext(os.path.basename(real))[0], kind
+    return {
+        "path": real, "platform": pkg.platform.lower(), "role": role, "kind": kind,
+        "title": title or os.path.splitext(os.path.basename(real))[0],
+        "title_id": title_id, "content_id": content_id,
+        "version": pkg.version, "category": pkg.category,
+    }
 
 
 def unit_layers(source, params):
@@ -1695,17 +1880,89 @@ def unit_layers(source, params):
 
     layers is {"base", "update", "addons"}: folders handed to build-pkg.py by
     name, so it builds what the param files say rather than guessing siblings.
-    A pkg source instead gives {"base": pkg_path, "rebuild": True}: the ps5
-    build runs against the extracted image.
+    A pkg source instead gives {"base": pkg_path, "rebuild": True}: the build
+    runs against the extracted image. PS4 pkg rebuilds may name an update and
+    add-on packages too, with patch_mode/mode choosing the build.
     """
     if not isinstance(source, dict):
         raise BadRequest("each source must be an object")
-    if source.get("pkg"):
-        if source.get("base") or source.get("update") or source.get("addons"):
+    if "pkg" in source:
+        if source.get("base"):
             raise BadRequest("a package rebuild takes no dump folders")
-        real, title, kind = scanned_pkg(source["pkg"])
-        return "ps5", {"base": real, "update": None, "addons": [],
-                       "rebuild": True, "kind": kind}, title
+        base_raw = source.get("pkg") or None
+        update_raw = source.get("update") or None
+        addon_raw = source.get("addons") or []
+        if not isinstance(addon_raw, list) or not all(isinstance(a, str) for a in addon_raw):
+            raise BadRequest("addons must be a list of packages")
+        if not all(isinstance(p, (str, type(None))) for p in (base_raw, update_raw)):
+            raise BadRequest("pkg and update must be package paths")
+        if not base_raw and not addon_raw:
+            raise BadRequest("a package rebuild needs a package")
+        base_meta = scanned_pkg(base_raw, "package") if base_raw else None
+        if base_meta and base_meta["platform"] == "ps5":
+            if update_raw or addon_raw:
+                raise BadRequest("PS5 package rebuilds take no update or add-ons")
+            return "ps5", {"base": base_meta["path"], "update": None, "addons": [],
+                           "rebuild": True, "kind": base_meta["kind"]}, base_meta["title"]
+        if base_meta:
+            if base_meta["role"] == "update":
+                raise BadRequest(f"{base_meta['path']} is an update package; select it "
+                                 "as the update for a base package")
+            if base_meta["role"] not in ("base", "addon"):
+                raise BadRequest(f"{base_meta['path']} is not a base or add-on package")
+        if params.get("no_update"):
+            update_raw = None
+        if params.get("build_no_dlc"):
+            addon_raw = []
+        patch_mode = source.get("patch_mode") or "combined"
+        if patch_mode not in ("combined", "separate", "skip"):
+            raise BadRequest(f"unknown update build mode: {patch_mode}")
+        if patch_mode == "skip":
+            update_raw = None
+        addon_metas = [scanned_pkg(a, "add-on package") for a in addon_raw]
+        for addon_meta in addon_metas:
+            if addon_meta["platform"] != "ps4" or addon_meta["role"] != "addon":
+                raise BadRequest(f"{addon_meta['path']} is not a PS4 add-on package")
+        if len({a["path"] for a in addon_metas}) != len(addon_metas):
+            raise BadRequest("the same add-on is selected twice")
+        title_id = (base_meta["title_id"] if base_meta
+                    else addon_metas[0]["title_id"] if addon_metas else None)
+        for addon_meta in addon_metas:
+            if (title_id and addon_meta["title_id"]
+                    and addon_meta["title_id"] != title_id):
+                raise BadRequest(f"add-on {addon_meta['path']} is for "
+                                 f"{addon_meta['title_id']}, not {title_id}")
+        update_meta = scanned_pkg(update_raw, "update package") if update_raw else None
+        if update_meta:
+            if update_meta["platform"] != "ps4" or update_meta["role"] != "update":
+                raise BadRequest(f"{update_meta['path']} is not a PS4 update package")
+            if (title_id and update_meta["title_id"]
+                    and update_meta["title_id"] != title_id):
+                raise BadRequest(f"update {update_meta['path']} is for "
+                                 f"{update_meta['title_id']}, not {title_id}")
+            if not base_meta:
+                raise BadRequest("an update package cannot be built without its "
+                                 "base package")
+        # None leaves the global PS4 mode in charge for a base-only rebuild;
+        # a combined base+update rebuild selects its own mode per row.
+        build_mode = None
+        if base_meta and update_meta:
+            if patch_mode == "separate":
+                build_mode = "separate"
+            else:
+                build_mode = source.get("mode") or "app-merge"
+                if build_mode not in ("app-merge", "remaster"):
+                    raise BadRequest(f"unknown combined build mode: {build_mode}")
+        lead = base_meta or addon_metas[0]
+        title = lead["title"] or lead["title_id"] or os.path.basename(lead["path"])
+        layers = {
+            "base": base_meta["path"] if base_meta else None,
+            "update": update_meta["path"] if update_meta else None,
+            "addons": [a["path"] for a in addon_metas],
+            "rebuild": True, "kind": base_meta["kind"] if base_meta else "Add-on",
+            "mode": build_mode, "platform": "ps4",
+        }
+        return "ps4", layers, title
     base, update = source.get("base") or None, source.get("update") or None
     addons = source.get("addons") or []
     if not isinstance(addons, list) or not all(isinstance(a, str) for a in addons):
@@ -1948,7 +2205,8 @@ def config():
     tools = {name: os.path.exists(path) for name, path in
              (("pfsdump", PFSDUMP), ("build-pkg", BUILD_PKG),
               ("backport-ps5", BACKPORT_PS5), ("psn-entitlements", PSN_ENTITLEMENTS),
-              ("prospero-pub-cmd", PROSPERO_PUB_CMD))}
+              ("prospero-pub-cmd", PROSPERO_PUB_CMD),
+              ("orbis-pub-cmd", ORBIS_PUB_CMD))}
     tools["wine"] = os.name == "nt" or shutil.which("wine") is not None
     return {"defaults": defaults, "roots": ROOTS, "native_picker": not ROOTS,
             "tools": tools, "log_dir": LOG_DIR}
@@ -2014,12 +2272,18 @@ class Handler(BaseHTTPRequestHandler):
                 root = resolve_path(arg("path"), "scan folder")
                 depth = int_in({"d": arg("depth")}, "d", 0, 8, SCAN_DEPTH, "scan depth")
                 units, found, truncated = dumpscan.scan(root, depth, SCAN_LIMIT)
-                if not os.path.isfile(PROSPERO_PUB_CMD):
-                    for u in units:
-                        if u.get("rebuild"):
-                            u["buildable"] = False
-                            u["notes"].append("rebuilding needs prospero-pub-cmd.exe, "
-                                              f"which is missing: {PROSPERO_PUB_CMD}")
+                rebuild_cmds = {
+                    "ps4": ("orbis-pub-cmd.exe", ORBIS_PUB_CMD),
+                    "ps5": ("prospero-pub-cmd.exe", PROSPERO_PUB_CMD),
+                }
+                for u in units:
+                    if not u.get("rebuild"):
+                        continue
+                    tool, path = rebuild_cmds.get(u.get("platform"), ("", ""))
+                    if tool and not os.path.isfile(path):
+                        u["buildable"] = False
+                        u["notes"].append(f"rebuilding needs {tool}, "
+                                          f"which is missing: {path}")
                 self._send(HTTPStatus.OK, {"path": root, "depth": depth, "units": units,
                                            "found": found, "truncated": truncated,
                                            "limit": SCAN_LIMIT})

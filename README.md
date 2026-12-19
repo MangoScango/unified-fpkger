@@ -15,7 +15,7 @@ Dockerized ftp dumper, fpkg builder, and backport creator for PS4 & PS5 games. S
 - Supports overlaying retail PS5 SC pkgs to repair dumps with missing metadata.
 - Build fpkg for AC DLC, as wells as AL (via stubbed AC fpkg) on both PS4 and PS5.
 - Supports unrolling combined PS5 dlc_emu dumps into individual fpkgs.
-- Rebuild existing PS5 fpkgs.
+- Rebuild existing PS4 and PS5 fpkgs.
 
 ## psn_entitlements.py
 - Searches the PSN API for all available AL DLC of a given title and automatically generates stub dumps for fpkg generation.

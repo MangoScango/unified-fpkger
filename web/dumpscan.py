@@ -1,11 +1,12 @@
-"""Finds title dumps under a folder by their param.sfo / param.json, and PS5 pkgs.
+"""Finds title dumps and PS4/PS5 packages under a folder.
 
 Every sce_sys/param.sfo (PS4) or sce_sys/param.json (PS5) found is one piece of
 content, and what it declares decides what it is: CATEGORY gd* is a base app,
 gp* an update, ac an add-on. Pieces are then grouped by the title ID they
 declare, so a base, its update and its add-ons come together wherever they sit
-and whatever their folders are called. Standalone PS5 .pkg files (parsed with
-ps_pkg_info) are listed too, one unit each, tagged for rebuilding.
+and whatever their folders are called. Standalone fpkg .pkg files (parsed with
+ps_pkg_info) are listed too and tagged for rebuilding; PS4 updates and add-ons
+join their base package by title ID.
 """
 
 import json
@@ -218,20 +219,26 @@ def read_meta(folder):
 
 
 def read_pkg_meta(path):
-    """One standalone PS5 package's identity from pkg.py, else None.
+    """One standalone package's identity from pkg.py, else None.
 
-    PS4 packages are skipped for now (their rebuild needs extra consideration),
-    and split sets fall out on their own: a headless main part fails to parse,
-    an SC tail is a metadata fragment rather than a rebuildable image.
+    Split sets fall out on their own: a headless main part fails to parse,
+    an SC tail is a metadata fragment rather than a rebuildable image. Retail
+    packages are skipped because their passcode is not available.
+
+    PS5 updates cannot be rebuilt on their own, so they are skipped too. PS4
+    updates are returned with role "update" so the scan can attach them to
+    their base package, just as it does for update dumps.
     """
     try:
         pkg = pkgmod.Pkg.open(path)
     except (pkgmod.PkgError, OSError):
         return None
     with pkg:
-        if pkg.platform != "PS5":
+        if pkg.platform not in ("PS4", "PS5"):
             return None
-        if pkg.edition == "Retail" or pkg.kind == "Update":
+        if pkg.edition == "Retail":
+            return None
+        if pkg.platform == "PS5" and pkg.kind == "Update":
             return None
         try:
             size = os.path.getsize(path)
@@ -239,24 +246,33 @@ def read_pkg_meta(path):
             return None
         if pkg.is_metadata_fragment(size):
             return None
-        return {"path": path, "platform": "ps5", "role": "base",
-                "rebuild": True, "edition": pkg.edition, "notes": [],
-                "icon": path if pkg.has_icon0() else False,
-                "kind": pkg.kind, "title": pkg.title, "title_id": pkg.title_id,
-                "content_id": pkg.content_id or None, "version": pkg.version,
-                "category": pkg.category, "fw": pkg.min_sdk,
-                "sdk": fw_from_hex(pkg.param.get("sdkVersion"))}
+        content_id = pkg.content_id or None
+        title_id = pkg.title_id or title_id_from_content_id(content_id or "") or None
+        meta = {
+            "path": path, "platform": pkg.platform.lower(), "role": "base",
+            "rebuild": True, "edition": pkg.edition, "notes": [],
+            "icon": path if pkg.has_icon0() else False,
+            "kind": pkg.kind, "title": pkg.title, "title_id": title_id,
+            "content_id": content_id, "version": pkg.version,
+            "category": pkg.category, "fw": pkg.min_sdk,
+            "sdk": fw_from_hex(pkg.param.get("sdkVersion")),
+        }
+        if pkg.platform == "PS4":
+            meta["role"] = ps4_role(pkg.category)
+            meta["kind"] = ps4_kind(pkg.category)
+            meta["sdk"] = None
+        return meta
 
 
 # --- scanning ------------------------------------------------------------------
 
 def find_trees(root, depth, limit):
-    """Metadata of every tree and PS5 package at or under root.
+    """Metadata of every tree and package at or under root.
 
-    A tree is a folder with a sce_sys param file; a package is a standalone PS5
-    .pkg (listed for rebuilding). depth is how many folders below root either
-    may sit. A tree is not searched inside, and symlinked folders are not
-    followed, so the walk stays in root. Returns (trees, truncated).
+    A tree is a folder with a sce_sys param file; a package is a standalone
+    fpkg .pkg (listed for rebuilding). depth is how many folders below root
+    either may sit. A tree is not searched inside, and symlinked folders are
+    not followed, so the walk stays in root. Returns (trees, truncated).
     """
     trees = []
 
@@ -297,8 +313,10 @@ def group(trees):
 
     PS4: each base collects the updates and add-ons declaring its title ID.
     Add-ons with no base found form an add-on only unit, which the PS4 builder
-    can build alone; updates with no base are listed but cannot be built. PS5:
-    each tree is its own unit, since the PS5 builder takes one folder.
+    can build alone; updates with no base are listed but cannot be built. Dump
+    trees and packages are grouped separately, since a dump build takes folders
+    while a package rebuild extracts packages. PS5: each tree is its own unit,
+    since the PS5 builder takes one folder.
     """
     units = []
     by_title = {}
@@ -308,8 +326,10 @@ def group(trees):
         if tree["platform"] == "ps5":
             units.append(unit(tree, [], []))
         else:
-            by_title.setdefault(tree["title_id"] or tree["path"], []).append(tree)
-    for title_id, members in by_title.items():
+            key = (tree["title_id"] or tree["path"], bool(tree.get("rebuild")))
+            by_title.setdefault(key, []).append(tree)
+    for (_title_id, _package), members in by_title.items():
+        title_id = members[0]["title_id"] or members[0]["path"]
         bases = [t for t in members if t["role"] == "base"]
         updates = sorted((t for t in members if t["role"] == "update"),
                          key=lambda t: version_key(t["version"]), reverse=True)
@@ -350,7 +370,8 @@ def unit(base, updates, addons):
         "kind": base["kind"] if base else ("Add-ons" if addons else "Update"),
         "version": base["version"] if base else None,
         "fw": base["fw"] if base else None, "sdk": base["sdk"] if base else None,
-        "rebuild": bool(base and base.get("rebuild")),
+        "rebuild": bool(base and base.get("rebuild"))
+                   or bool(not base and addons and all(t.get("rebuild") for t in addons)),
         "edition": base.get("edition") if base else None,
         "icon": icon_from["path"] if icon_from else None,
         "base": base, "updates": updates, "addons": addons,
