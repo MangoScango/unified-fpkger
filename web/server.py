@@ -548,6 +548,7 @@ class Job:
         self.step = ""
         self.error = ""
         self.outputs = []
+        self.extractions = []
         self.created = time.time()
         self.started = self.finished = None
         self.lines = collections.deque(maxlen=self.MAX_LINES)
@@ -1005,6 +1006,7 @@ def extract_ps4_step(job, spec, pkg_path):
                            "extraction; move it away")
         job.say(f"reusing existing extraction: {tree}")
         job.outputs.append(dest)
+        job.extractions.append(dest)
         return tree
 
     os.makedirs(dest)
@@ -1039,6 +1041,7 @@ def extract_ps4_step(job, spec, pkg_path):
         shutil.rmtree(dest, ignore_errors=True)
         raise
     job.outputs.append(dest)
+    job.extractions.append(dest)
     return tree
 
 
@@ -1090,6 +1093,7 @@ def extract_step(job, spec, pkg_path):
         if not os.path.isfile(param_json):
             raise JobError(f"the extraction finished but {param_json} is missing")
     job.outputs.append(dest)
+    job.extractions.append(dest)
     return dest
 
 
@@ -1117,7 +1121,6 @@ def build_step(job, spec, src, platform):
                 raise JobError("nothing to build: the package rebuild has no "
                                "base or add-ons")
             src = base_dir or addon_dirs[0]
-            mode = layers.get("mode") or mode
         before = package_mtimes(out_dir)
         job.step = f"building {os.path.basename(src)} (PS4)"
         opts = spec["ps4"]
@@ -1407,6 +1410,23 @@ def delete_dumps(job, dump_dir, title, out_dir):
         job.outputs = [o for o in job.outputs if o != path]
 
 
+def delete_extractions(job, spec):
+    """Removes the pkg extractions a successful rebuild used."""
+    protected = [spec["out_dir"]]
+    backport = spec.get("backport_after") or {}
+    if backport.get("out"):
+        protected.append(backport["out"])
+    for path in dict.fromkeys(job.extractions):
+        if not os.path.isdir(path):
+            continue
+        if any(out == path or out.startswith(path + os.sep) for out in protected):
+            job.say(f"keeping {path}: an output directory is inside it")
+            continue
+        job.say(f"deleting extraction: {path}")
+        shutil.rmtree(path)
+        job.outputs = [o for o in job.outputs if o != path]
+
+
 def execute(job):
     spec = job.plan
     if job.kind == "dump":
@@ -1432,6 +1452,7 @@ def execute(job):
             for tree in created:
                 build_ps5(job, sub, tree, spec["out_dir"])
         chained_backport_step(job, spec, build_source)
+        delete_extractions(job, spec)
     elif job.kind == "dlc-split":
         dlc_split_step(job, spec)
     elif job.kind == "psn-unlockers":
@@ -1895,7 +1916,7 @@ def unit_layers(source, params):
     name, so it builds what the param files say rather than guessing siblings.
     A pkg source instead gives {"base": pkg_path, "rebuild": True}: the build
     runs against the extracted image. PS4 pkg rebuilds may name an update and
-    add-on packages too, with patch_mode/mode choosing the build.
+    add-on packages too.
     """
     if not isinstance(source, dict):
         raise BadRequest("each source must be an object")
@@ -1927,11 +1948,6 @@ def unit_layers(source, params):
             update_raw = None
         if params.get("build_no_dlc"):
             addon_raw = []
-        patch_mode = source.get("patch_mode") or "combined"
-        if patch_mode not in ("combined", "separate", "skip"):
-            raise BadRequest(f"unknown update build mode: {patch_mode}")
-        if patch_mode == "skip":
-            update_raw = None
         addon_metas = [scanned_pkg(a, "add-on package") for a in addon_raw]
         for addon_meta in addon_metas:
             if addon_meta["platform"] != "ps4" or addon_meta["role"] != "addon":
@@ -1956,16 +1972,6 @@ def unit_layers(source, params):
             if not base_meta:
                 raise BadRequest("an update package cannot be built without its "
                                  "base package")
-        # None leaves the global PS4 mode in charge for a base-only rebuild;
-        # a combined base+update rebuild selects its own mode per row.
-        build_mode = None
-        if base_meta and update_meta:
-            if patch_mode == "separate":
-                build_mode = "separate"
-            else:
-                build_mode = source.get("mode") or "app-merge"
-                if build_mode not in ("app-merge", "remaster"):
-                    raise BadRequest(f"unknown combined build mode: {build_mode}")
         lead = base_meta or addon_metas[0]
         title = lead["title"] or lead["title_id"] or os.path.basename(lead["path"])
         layers = {
@@ -1973,7 +1979,7 @@ def unit_layers(source, params):
             "update": update_meta["path"] if update_meta else None,
             "addons": [a["path"] for a in addon_metas],
             "rebuild": True, "kind": base_meta["kind"] if base_meta else "Add-on",
-            "mode": build_mode, "platform": "ps4",
+            "platform": "ps4",
         }
         return "ps4", layers, title
     base, update = source.get("base") or None, source.get("update") or None

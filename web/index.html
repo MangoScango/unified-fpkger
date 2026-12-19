@@ -549,8 +549,6 @@ function choiceFor(u) {
   const c = {
     update: old && (old.update === "" || updates.has(old.update)) ? old.update : (u.updates[0]?.path || ""),
     addons: old ? new Set([...old.addons].filter(p => addons.has(p))) : addons,
-    patchMode: old && ["combined", "separate"].includes(old.patchMode) ? old.patchMode : "combined",
-    combinedMode: old && ["app-merge", "remaster"].includes(old.combinedMode) ? old.combinedMode : "app-merge",
   };
   choices.set(u.id, c);
   return c;
@@ -574,33 +572,8 @@ function layerControls(u, c) {
     }
     select.add(new Option("No update", ""));
     select.value = c.update;
-    let syncMode = () => {};
-    select.addEventListener("change", () => { c.update = select.value; pick(u, true); syncMode(); });
+    select.addEventListener("change", () => { c.update = select.value; pick(u, true); });
     wrap.append(el("label", {className: "layer"}, "Update", select));
-    if (u.rebuild) {
-      const patchSelect = el("select", {ariaLabel: `Update build mode for ${u.title || u.title_id}`});
-      patchSelect.add(new Option("Combined", "combined"));
-      patchSelect.add(new Option("Separated", "separate"));
-      patchSelect.value = c.patchMode;
-      const combinedSelect = el("select", {ariaLabel: `Combined build for ${u.title || u.title_id}`});
-      combinedSelect.add(new Option("Merged app + update", "app-merge"));
-      combinedSelect.add(new Option("Remaster", "remaster"));
-      combinedSelect.value = c.combinedMode;
-      const patchRow = el("label", {className: "layer"}, "Update build", patchSelect);
-      const combinedRow = el("label", {className: "layer"}, "Combined build", combinedSelect);
-      patchSelect.addEventListener("change", () => {
-        c.patchMode = patchSelect.value;
-        syncMode();
-      });
-      combinedSelect.addEventListener("change", () => { c.combinedMode = combinedSelect.value; });
-      syncMode = () => {
-        const on = Boolean(c.update);
-        patchRow.hidden = !on;
-        combinedRow.hidden = !on || c.patchMode !== "combined";
-      };
-      wrap.append(patchRow, combinedRow);
-      syncMode();
-    }
   } else if (u.updates.length) {
     wrap.append(el("span", {className: "hint",
       textContent: "Update found: " + u.updates.map(t => t.path).join(", ")}));
@@ -862,8 +835,6 @@ function selectedSources() {
         pkg: u.base?.path || null,
         update: u.base ? (c.update || null) : null,
         addons: [...c.addons],
-        patch_mode: c.patchMode,
-        mode: c.combinedMode,
       };
     }
     const c = choices.get(u.id);
